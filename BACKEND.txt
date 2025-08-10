@@ -1,0 +1,205 @@
+Backend (Node + Express + MongoDB)
+
+Create a folder backend. Files below.
+
+package.json (run npm init -y then install packages below)
+
+{
+  "name": "exam-backend",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js"
+  }
+}
+
+Install:
+
+npm i express mongoose bcryptjs jsonwebtoken cors dotenv
+npm i -D nodemon
+
+.env (create locally)
+
+PORT=5000
+MONGO_URI=<your_mongo_connection_string>
+JWT_SECRET=replace_with_a_strong_secret
+JWT_EXPIRES_IN=7d
+
+server.js
+
+require('dotenv').config();
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+
+const authRoutes = require('./routes/auth');
+const questionRoutes = require('./routes/questions');
+const submitRoutes = require('./routes/submit');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+app.use('/api/auth', authRoutes);
+app.use('/api/questions', questionRoutes);
+app.use('/api/submit', submitRoutes);
+
+const PORT = process.env.PORT || 5000;
+mongoose.connect(process.env.MONGO_URI, { useNewUrlParser: true, useUnifiedTopology: true })
+  .then(()=> {
+    console.log('Mongo connected');
+    app.listen(PORT, ()=> console.log(Server running on ${PORT}));
+  })
+  .catch(err => console.error(err));
+
+models/User.js
+
+const mongoose = require('mongoose');
+
+const userSchema = new mongoose.Schema({
+  name: { type: String },
+  email: { type: String, required: true, unique: true },
+  passwordHash: { type: String, required: true }
+}, { timestamps: true });
+
+module.exports = mongoose.model('User', userSchema);
+
+models/Question.js
+
+const mongoose = require('mongoose');
+
+const questionSchema = new mongoose.Schema({
+  text: String,
+  options: [String],
+  correctIndex: Number
+});
+
+module.exports = mongoose.model('Question', questionSchema);
+
+middleware/auth.js
+
+const jwt = require('jsonwebtoken');
+
+module.exports = function(req, res, next) {
+  const token = req.header('Authorization')?.split(' ')[1];
+  if (!token) return res.status(401).json({ msg: 'No token' });
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    req.user = payload;
+    next();
+  } catch (err) {
+    return res.status(401).json({ msg: 'Invalid token' });
+}
+}
+routes/auth.js
+
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+const router = express.Router();
+
+// register
+router.post('/register', async (req,res) => {
+  const { name, email, password } = req.body;
+  try {
+    let user = await User.findOne({ email });
+    if (user) return res.status(400).json({ msg: 'User exists' });
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(password, salt);
+    user = new User({ name, email, passwordHash });
+    await user.save();
+    const token = jwt.sign({ id: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+    res.json({ token, user: { id: user._id, email: user.email, name: user.name } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// login
+router.post('/login', async (req,res)=>{
+  const { email, password } = req.body;
+  try {
+    const user = await User.findOne({ email });
+    if (!user) return res.status(400).json({ msg: 'Invalid credentials' });
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) return res.status(400).json({ msg: 'Invalid credentials' });
+    const token = jwt.sign({ id: user._id, email: user.email }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
+    res.json({ token, user: { id: user._id, email: user.email, name: user.name } });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+module.exports = router;
+
+routes/questions.js
+
+const express = require('express');
+const router = express.Router();
+const Question = require('../models/Question');
+const auth = require('../middleware/auth');
+
+// public route for simplicity: return random n questions
+router.get('/random/:count', auth, async (req, res) => {
+  const count = parseInt(req.params.count) || 10;
+  try {
+    const total = await Question.countDocuments();
+    const random = Math.max(0, Math.floor(Math.random() * Math.max(1, total - count)));
+    // simpler: aggregate random sample
+    const qs = await Question.aggregate([{ $sample: { size: count } }]);
+    // remove correctIndex from response (so client can't see the answer)
+    const sanitized = qs.map(q => ({ id: q._id, text: q.text, options: q.options }));
+    res.json(sanitized);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+module.exports = router;
+
+routes/submit.js
+
+const express = require('express');
+const router = express.Router();
+const Question = require('../models/Question');
+const auth = require('../middleware/auth');
+
+//submit answers: body { answers: [{ questionId, selectedIndex }] }
+router.post('/', auth, async (req, res) => {
+  const { answers } = req.body;
+  if (!answers || !Array.isArray(answers)) return res.status(400).json({ msg: 'answers required' });
+  try {
+    const questionIds = answers.map(a => a.questionId);
+    const qs = await Question.find({ _id: { $in: questionIds } });
+    // build map
+    const map = {};
+    qs.forEach(q => map[q._id.toString()] = q);
+    // score
+    let correct = 0;
+    answers.forEach(a => {
+      const q = map[a.questionId];
+      if (q && q.correctIndex === a.selectedIndex) correct++;
+    });
+    const total = answers.length;
+    res.json({ total, correct, scorePercent: Math.round((correct/total)*100) });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+module.exports = router;
+
+Seed some questions (one-off script or use Mongo client). Simple example script seed.js:
+
+// run with node seed.js after setting MONGO_URI
+const mongoose = require('mongoose');
+const Question = require('./models/Question');
+require('dotenv').config();
+
+const data = [
+  { text: 'What is 2+2?', options: ['1','2','3','4'], correctIndex: 3 },
+  { text: 'Which is a JS framework?', options: ['Laravel','React','Django','Rails'], correctIndex: 1 },
+// add more...
+];
+
+mongoose.connect(process.env.MONGO_URI).then(async ()=>{
+  await Question.deleteMany({});
+  await Question.insertMany(data);
+  console.log('seeded'); process.exit(0);
+}).catch(err => console.error(err));
+
+
